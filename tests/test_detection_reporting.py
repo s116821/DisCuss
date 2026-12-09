@@ -13,12 +13,12 @@ import pytest
 from discuss.config import ConfigError, validate_config
 from discuss.coordinator import Coordinator
 from discuss.detection_reporting import HEADER, DetectionFeed, instances, notice, render, units
-from discuss.discord_adapter import DiscordListener
+from discuss.discord_adapter import DiscordListener, MemberSink
 from discuss.lexicon import Lexicon
 from discuss.speech import SpeechChunk, SpeechPipeline, SpeechWord
 from discuss.storage import Store
 from test_config_policy import config_data
-from test_runtime import Worker, moment
+from test_runtime import Transcriber, Worker, frame, moment
 
 
 def configured(*, interval: float = 0):
@@ -291,6 +291,47 @@ def test_primary_channel_fallback_override_and_safe_sdk_arguments(tmp_path: Path
         await listener.close()
         await pipeline.close()
         store.close()
+
+    asyncio.run(run())
+
+
+def test_departed_speaker_keeps_capture_name_through_digest_retry(tmp_path: Path) -> None:
+    async def run() -> None:
+        cfg = configured(interval=60)
+        cfg.transcription.minimum_chunk_seconds = 0.02
+        cfg.servers[0].profanity.custom_words = ["violet"]
+        store = Store(tmp_path / "statistics.sqlite3")
+        pipeline = SpeechPipeline(cfg, store, Transcriber())
+        feed = pipeline.detection_feed
+        clock = 0
+        feed.monotonic = lambda: clock
+        send = AsyncMock(side_effect=[OSError(), "receipt"])
+        feed.bind(send, lambda s, m: "Unknown member", lambda s: True)
+
+        member = SimpleNamespace(bot=False, voice=SimpleNamespace(channel=SimpleNamespace(id=10)), display_name="@Fox")
+        guild = Mock()
+        guild.get_member.return_value = member
+        client = Mock()
+        client.get_guild.return_value = guild
+        sink = MemberSink(client, pipeline.new_sink(), "1", "10")
+        try:
+            await sink.write(frame(100, moment()))
+            guild.get_member.return_value = None
+            await sink.close("disconnect")
+            pipeline.start()
+            async with asyncio.timeout(2):
+                while not feed.pending:
+                    await asyncio.sleep(0.001)
+            for clock in (60, 70):
+                feed.tick()
+                await feed.tasks["1"]
+            pages = [call.args[1] for call in send.await_args_list]
+            assert len(pages) == 2 and pages[0] == pages[1]
+            assert " — ＠Fox," in pages[0]
+            assert not feed.pending
+        finally:
+            await pipeline.close()
+            store.close()
 
     asyncio.run(run())
 

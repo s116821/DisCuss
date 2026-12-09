@@ -86,7 +86,7 @@ class MemberSink:
             and member.voice.channel is not None
             and member.voice.channel.id == frame.channel_id
         ):
-            await self.sink.write(frame)
+            await self.sink.write(frame, member.display_name)
 
     async def close(self, reason: str) -> None:
         await self.sink.close(reason)
