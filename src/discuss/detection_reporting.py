@@ -91,10 +91,11 @@ class Instance:
     count: int
     queued_at: float
     serial: int = 0
+    speaker_name: str = field(default="", repr=False)
 
     @property
     def size(self) -> int:
-        return len(self.quote.encode("utf-8")) + 128
+        return len(self.quote.encode("utf-8")) + len(self.speaker_name.encode("utf-8")) + 128
 
 
 def instances(
@@ -263,6 +264,8 @@ class DetectionFeed:
         text: str,
         matches: list[Match],
         times: list[datetime],
+        *,
+        speaker_name: str = "",
     ) -> None:
         policy = self.policy(server)
         if self._closed or not policy or not policy.detection_reporting.enabled or not matches:
@@ -280,11 +283,11 @@ class DetectionFeed:
         for item in batch:
             if not self.permitted(item):
                 continue
+            self._serial += 1
+            item = replace(item, serial=self._serial, speaker_name=speaker_name)
             if item.size > settings.max_pending_bytes:
                 self.dropped += 1
                 continue
-            self._serial += 1
-            item = replace(item, serial=self._serial)
             self.pending.append(item)
             self.due.setdefault(server, now + settings.interval_seconds)
             while (
@@ -350,7 +353,7 @@ class DetectionFeed:
         pages: list[tuple[str, list[Instance]]] = []
         page, items = HEADER, []
         for item in batch:
-            line = render(item, self._name(item.server, item.member), server)
+            line = render(item, item.speaker_name or self._name(item.server, item.member), server)
             if units(line) + units(HEADER) + 1 > PAGE_UNITS:
                 self.pending.remove(item)
                 self.dropped += 1

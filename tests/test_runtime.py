@@ -421,7 +421,7 @@ def test_rtp_gaps_global_buffers_and_unexpected_channels(tmp_path: Path) -> None
         client = SimpleNamespace(
             get_guild=lambda s: SimpleNamespace(
                 get_member=lambda m: SimpleNamespace(
-                    bot=m == 200, voice=SimpleNamespace(channel=SimpleNamespace(id=10))
+                    bot=m == 200, display_name="Test speaker", voice=SimpleNamespace(channel=SimpleNamespace(id=10))
                 )
             )
         )

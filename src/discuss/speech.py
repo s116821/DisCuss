@@ -43,6 +43,7 @@ class SpeechChunk:
     chunk_id: str
     started_at: datetime
     pcm: bytes = field(repr=False)
+    speaker_name: str = field(default="", repr=False)
 
 
 class Frame(Protocol):
@@ -112,6 +113,7 @@ class LocalTranscriber:
 class Buffer:
     started_at: datetime
     last_voice_at: datetime
+    speaker_name: str = field(default="", repr=False)
     pcm: bytearray = field(default_factory=bytearray, repr=False)
     last_timestamp: int | None = None
     last_samples: int = 0
@@ -134,7 +136,7 @@ class Segmenter:
             if key[0] == server and (member is None or key[2] == member):
                 self.buffers.pop(key)
 
-    def feed(self, frame: Frame) -> None:
+    def feed(self, frame: Frame, speaker_name: str = "") -> None:
         if not frame.pcm:
             return
         if len(frame.pcm) > self.settings.max_chunk_seconds * 192000 or len(frame.pcm) % 4:
@@ -173,7 +175,9 @@ class Segmenter:
             if len(self.buffers) >= self.settings.max_speakers:
                 self.dropped += 1
                 return
-            buffer = Buffer(frame.received_at - timedelta(seconds=len(frame.pcm) / 192000), frame.received_at)
+            buffer = Buffer(
+                frame.received_at - timedelta(seconds=len(frame.pcm) / 192000), frame.received_at, speaker_name
+            )
             self.buffers[key] = buffer
         if voiced:
             buffer.last_voice_at = frame.received_at
@@ -197,7 +201,7 @@ class Segmenter:
         buffer = self.buffers.pop(key)
         if len(buffer.pcm) / 192000 < self.settings.minimum_chunk_seconds:
             return
-        chunk = SpeechChunk(*key, uuid.uuid4().hex, buffer.started_at, bytes(buffer.pcm))
+        chunk = SpeechChunk(*key, uuid.uuid4().hex, buffer.started_at, bytes(buffer.pcm), buffer.speaker_name)
         if not self.emit(chunk):
             self.dropped += 1
 
@@ -334,6 +338,7 @@ class SpeechPipeline:
                                 text,
                                 matches,
                                 match_times,
+                                speaker_name=chunk.speaker_name,
                             )
                         except Exception:
                             self.detection_feed.failures += 1
@@ -375,8 +380,8 @@ class PipelineSink:
     def __init__(self, pipeline: SpeechPipeline, segmenter: Segmenter) -> None:
         self.pipeline, self.segmenter = pipeline, segmenter
 
-    async def write(self, frame: Frame) -> None:
-        self.segmenter.feed(frame)
+    async def write(self, frame: Frame, speaker_name: str = "") -> None:
+        self.segmenter.feed(frame, speaker_name)
         if self.pipeline.buffered_bytes > self.pipeline.config.transcription.max_buffer_bytes:
             self.segmenter.discard(str(frame.server_id), str(frame.member_id))
             self.pipeline.dropped += 1
