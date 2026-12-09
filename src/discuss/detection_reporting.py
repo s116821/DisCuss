@@ -310,8 +310,7 @@ class DetectionFeed:
         await self._remove_deleted(list(self.pending))
         self._schedule()
 
-    def _schedule(self) -> None:
-        now = self.monotonic()
+    def _prune_pending(self, now: float) -> None:
         retained = deque()
         for item in self.pending:
             policy = self.policy(item.server)
@@ -320,6 +319,10 @@ class DetectionFeed:
             elif self.permitted(item):
                 retained.append(item)
         self.pending = retained
+
+    def _schedule(self) -> None:
+        now = self.monotonic()
+        self._prune_pending(now)
         for key, items in list(self.inflight_items.items()):
             if any(i not in self.pending for i in items):
                 task = self.inflight.get(key)
@@ -376,6 +379,7 @@ class DetectionFeed:
         try:
             for page, items in pages[: server.detection_reporting.max_pages_per_flush]:
                 await self._remove_deleted(items)
+                self._prune_pending(self.monotonic())
                 if (
                     self._closed
                     or not self._ready(server)

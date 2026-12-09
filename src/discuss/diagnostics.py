@@ -95,6 +95,8 @@ class HealthPublisher:
         write_snapshot(self.store.path.parent, snapshot)
 
     async def finish(self, snapshot: dict) -> None:
-        self.offer(snapshot)
-        assert self.task is not None
-        await self.task
+        try:
+            if self.task is not None:
+                await self.task
+        finally:
+            await self.store.run(write_snapshot, self.store.path.parent, snapshot)

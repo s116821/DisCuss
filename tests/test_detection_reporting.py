@@ -219,6 +219,33 @@ def test_expiry_backing_deletion_and_shutdown_discard(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_quote_expires_while_publication_waits_on_disk(tmp_path: Path, monkeypatch) -> None:
+    async def run() -> None:
+        cfg, store, clock, feed = clocked_feed(tmp_path)
+        send = AsyncMock()
+        feed.bind(send, lambda s, m: "Member", lambda s: True)
+        entered, release = asyncio.Event(), asyncio.Event()
+        validate = feed._remove_deleted
+
+        async def stalled(items):
+            entered.set()
+            await release.wait()
+            await validate(items)
+
+        monkeypatch.setattr(feed, "_remove_deleted", stalled)
+        add(store, feed, "a")
+        await asyncio.wait_for(entered.wait(), 2)
+        clock[0] = cfg.servers[0].detection_reporting.max_pending_age_seconds
+        release.set()
+        await feed.tasks["1"]
+        send.assert_not_awaited()
+        assert feed.expired == 1 and not feed.pending
+        await feed.close()
+        store.close()
+
+    asyncio.run(run())
+
+
 def test_optout_cancels_inflight_without_reviving_on_optin(tmp_path: Path) -> None:
     async def run() -> None:
         _, store, _, feed = clocked_feed(tmp_path)

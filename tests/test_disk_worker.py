@@ -4,10 +4,13 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from discuss.diagnostics import HealthPublisher, write_snapshot
+from discuss.discord_adapter import DiscordListener
 from discuss.speech import SpeechPipeline
 from discuss.storage import Store
 from test_runtime import Transcriber, config, frame, moment
@@ -41,10 +44,21 @@ def test_slow_disk_preserves_privacy_order_and_coalesces_health(tmp_path: Path, 
                 writer.offer({"sample": 3})
                 await sink.write(frame(100, moment()))
                 assert pipeline.buffered_bytes
-                pipeline.discard("1", "100")
-                deny = asyncio.create_task(store.set_restriction("1", "100", True, moment()))
-                await asyncio.sleep(0)
+                cfg = pipeline.config
+                listener = DiscordListener(cfg.bots[0], cfg, store, pipeline)
+                acknowledged = asyncio.Event()
+                interaction = SimpleNamespace(
+                    guild_id=1,
+                    user=SimpleNamespace(id=100),
+                    response=SimpleNamespace(
+                        is_done=acknowledged.is_set, defer=AsyncMock(side_effect=lambda **kw: acknowledged.set())
+                    ),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+                deny = asyncio.create_task(listener.commands.get_command("opt_out").callback(interaction))
+                await acknowledged.wait()
                 assert not deny.done() and not pipeline.allowed("1", "100")
+                interaction.followup.send.assert_not_awaited()
                 await sink.write(frame(100, moment()))
                 assert not pipeline.buffered_bytes
                 allow = asyncio.create_task(store.set_restriction("1", "100", False, moment()))
@@ -55,6 +69,8 @@ def test_slow_disk_preserves_privacy_order_and_coalesces_health(tmp_path: Path, 
         finally:
             release.set()
         await asyncio.gather(deny, allow, deny_again)
+        interaction.followup.send.assert_awaited_once()
+        await listener.close()
         assert not pipeline.allowed("1", "100")
         await writer.finish({"sample": 4, "running": False})
         assert writes[0] == (disk_thread, 1) and writes[-1] == (disk_thread, 4)
@@ -90,6 +106,25 @@ def test_failed_restriction_stays_closed_until_successful_opt_in(tmp_path: Path,
         monkeypatch.setattr(store, "set_opt_out", original)
         asyncio.run(store.set_restriction("1", "100", False, datetime.now(UTC)))
         assert not store.capture_blocked("1", "100")
+
+
+def test_final_health_after_temporary_write_failure(tmp_path: Path, monkeypatch) -> None:
+    def fail_while_running(root, snapshot):
+        if snapshot["running"]:
+            raise OSError("test write failure")
+        write_snapshot(root, snapshot)
+
+    monkeypatch.setattr("discuss.diagnostics.write_snapshot", fail_while_running)
+
+    async def exercise(store):
+        writer = HealthPublisher(store)
+        writer.offer({"running": True})
+        with pytest.raises(OSError):
+            await writer.finish({"running": False})
+
+    with Store.background(tmp_path / "statistics.sqlite3") as store:
+        asyncio.run(exercise(store))
+    assert not json.loads((tmp_path / "health.json").read_text())["running"]
 
 
 def test_sqlite_writer_stall_allows_frames_and_only_writes_latest_waiting_health(tmp_path: Path, monkeypatch) -> None:

@@ -122,8 +122,9 @@ async def _run(config: Config, store: Store, transcriber: LocalTranscriber, conf
     finally:
         log.info("service_stopping")
         reports.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await reports
-        await coordinator.close(datetime.now(UTC))
-        await health.finish(health_snapshot(coordinator, running=False))
+        await asyncio.gather(reports, return_exceptions=True)
+        try:
+            await coordinator.close(datetime.now(UTC))
+        finally:
+            await health.finish(health_snapshot(coordinator, running=False))
         log.info("service_stopped")
