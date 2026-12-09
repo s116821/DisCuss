@@ -84,7 +84,7 @@ class Coordinator:
         return [
             ChannelPresence(
                 c.channel_id,
-                tuple(m for m in c.members if not self.store.opted_out(server.server_id, m.member_id)),
+                tuple(m for m in c.members if not self.store.capture_blocked(server.server_id, m.member_id)),
                 c.permitted,
                 c.full,
             )
@@ -103,7 +103,7 @@ class Coordinator:
                 raise ValueError("Restart is required when credentials or speech settings change")
             for server in self.config.servers:
                 for worker in self.listeners.values():
-                    self.store.monitor(worker.name, server.server_id, "0", [], now, healthy=False)
+                    await self.store.run(self.store.monitor, worker.name, server.server_id, "0", [], now, healthy=False)
             await asyncio.gather(
                 *(worker.release(s.server_id) for worker in self.listeners.values() for s in self.config.servers),
                 return_exceptions=True,
@@ -145,10 +145,11 @@ class Coordinator:
                 await self.report_tick(now, monotonic)
 
     async def report_tick(self, now: datetime, monotonic: float) -> None:
-        self.pipeline.detection_feed.tick()
+        await self.store.run(self.store.refresh_privacy)
+        await self.pipeline.detection_feed.tick()
         for server in self.config.servers:
             targets = []
-            if not self.store.disabled(server.server_id):
+            if not self.store.capture_blocked(server.server_id):
                 for worker in self.listeners.values():
                     if not worker.capture_ready(server.server_id):
                         continue
@@ -166,14 +167,14 @@ class Coordinator:
             segmenter.expire(now)
         watermark = self.pipeline.watermark(now)
         for server in self.config.servers:
-            self.scheduler.queue_due(server, watermark)
-            self.scheduler.prune(server, watermark)
+            await self.store.run(self.scheduler.queue_due, server, watermark)
+            await self.store.run(self.scheduler.prune, server, watermark)
         await asyncio.gather(*(self._reports(server, monotonic) for server in self.config.servers))
 
     async def _server_tick(self, server: Server, now: datetime, monotonic: float) -> None:
         primary = self.listeners[server.primary_bot]
         targets: dict[str, str] = {}
-        enabled = server.monitoring_enabled and not self.store.disabled(server.server_id)
+        enabled = server.monitoring_enabled and not self.store.capture_blocked(server.server_id)
         if enabled:
             if server.mode == "head_hunt" and primary.ready(server.server_id):
                 channels = self._channels(primary, server)
@@ -254,7 +255,8 @@ class Coordinator:
                     self.pipeline.playback.unassign(server.server_id, worker.name)
                 else:
                     self.pipeline.playback.discard(server.server_id)
-                self.store.monitor(
+                await self.store.run(
+                    self.store.monitor,
                     worker.name,
                     server.server_id,
                     current,
@@ -291,7 +293,8 @@ class Coordinator:
             occupants = next((c.members for c in self._channels(worker, server) if c.channel_id == channel), ())
             members = [m.member_id for m in occupants if not m.is_bot and m.can_transmit]
             healthy = target is not None and worker.capture_ready(server.server_id) and self.pipeline.ready
-            self.store.monitor(
+            await self.store.run(
+                self.store.monitor,
                 worker.name,
                 server.server_id,
                 channel or "0",
@@ -313,7 +316,15 @@ class Coordinator:
             )
             self._retry[key] = monotonic + 10
             self.errors[server.server_id] = "Listener unavailable; retrying this assignment"
-            self.store.monitor(worker.name, server.server_id, current or target or "0", [], self.clock(), healthy=False)
+            await self.store.run(
+                self.store.monitor,
+                worker.name,
+                server.server_id,
+                current or target or "0",
+                [],
+                self.clock(),
+                healthy=False,
+            )
 
     async def _reports(self, server: Server, monotonic: float) -> None:
         if monotonic < self._report_retry.get(server.server_id, 0):
@@ -337,6 +348,6 @@ class Coordinator:
         await self.pipeline.detection_feed.close()
         for server in self.config.servers:
             for worker in self.listeners.values():
-                self.store.monitor(worker.name, server.server_id, "0", [], now, healthy=False)
+                await self.store.run(self.store.monitor, worker.name, server.server_id, "0", [], now, healthy=False)
         await asyncio.gather(*(w.close() for w in self.listeners.values()), return_exceptions=True)
         await self.pipeline.close()

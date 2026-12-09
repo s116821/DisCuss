@@ -481,13 +481,13 @@ def test_independent_servers_and_reports_during_blocked_handshake(tmp_path: Path
 
 def test_local_health_without_credentials_and_intentional_setup_exit(tmp_path: Path, capsys) -> None:
     from discuss.cli import main
-    from discuss.diagnostics import write_health
+    from discuss.diagnostics import health_snapshot, write_snapshot
 
     db = Store(tmp_path / "state.sqlite3")
     cfg = config()
     pipeline = SpeechPipeline(cfg, db, Transcriber())
     coordinator = Coordinator(cfg, db, pipeline, {"primary": Worker("primary", {})})
-    write_health(tmp_path, coordinator, running=False)
+    write_snapshot(tmp_path, health_snapshot(coordinator, running=False))
     text = (tmp_path / "health.json").read_text()
     assert cfg.bots[0].token.get_secret_value() not in text and "pcm" not in text
     assert main(["status", "--state-dir", str(tmp_path)]) == 1

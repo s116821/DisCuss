@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Generator, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from .calendar import from_microseconds, utc_microseconds
@@ -86,8 +90,86 @@ class Store:
             self.db.close()
             raise ValueError("Unsupported statistics schema version")
 
+        self._worker: ThreadPoolExecutor | None = None
+        self._pending_blocks: dict[tuple[str, str | None], object] = {}
+        self._privacy: frozenset[tuple[str, str | None]] = frozenset()
+        self._data_version = -1
+        self.refresh_privacy()
+
+    @classmethod
+    @contextmanager
+    def background(cls, path: Path) -> Generator[Store, None, None]:
+        """Open and close the service connection on its one owner thread."""
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="discuss-disk") as worker:
+            store = worker.submit(cls, path).result()
+            store._worker = worker
+            try:
+                worker.submit(store.recover).result()
+                yield store
+            finally:
+                worker.submit(store.close).result()
+
+    async def run[**P, T](self, operation: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+        if self._worker is None:
+            return operation(*args, **kwargs)
+        future = asyncio.get_running_loop().run_in_executor(self._worker, partial(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # Finish submitted work (especially an acknowledged report receipt) before releasing its caller.
+            await future
+            raise
+
+    def refresh_privacy(self) -> None:
+        # PRAGMA data_version changes only for commits from another connection (e.g. CLI deletion).
+        version = self.db.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._data_version:
+            self._privacy = frozenset(
+                (row[0], row[1])
+                for row in self.db.execute(
+                    "SELECT server, NULL FROM controls WHERE disabled UNION ALL "
+                    "SELECT server, member FROM preferences WHERE opted_out"
+                )
+            )
+            self._data_version = version
+
+    def capture_blocked(self, server: str, member: str | None = None) -> bool:
+        key = (server, member)
+        return key in self._privacy or key in self._pending_blocks
+
+    async def set_restriction(self, server: str, member: str | None, blocked: bool, at: datetime) -> None:
+        key = (server, member)
+        token = object()
+        if blocked or self.capture_blocked(server, member):
+            self._pending_blocks[key] = token
+        committed = False
+        try:
+            if member is None:
+                await self.run(self.set_disabled, server, blocked)
+            else:
+                await self.run(self.set_opt_out, server, member, blocked, at)
+            committed = True
+        except asyncio.CancelledError:
+            # run() waits for the submitted operation and propagates any disk failure first.
+            committed = True
+            raise
+        finally:
+            if committed and self._pending_blocks.get(key) is token:
+                del self._pending_blocks[key]
+
+    def _cache_setting(self, server: str, member: str | None, blocked: bool) -> None:
+        key = {(server, member)}
+        self._privacy = self._privacy | key if blocked else self._privacy - key
+
     def close(self) -> None:
         self.db.close()
+
+    def missing_chunks(self, keys: set[tuple[str, str, str]]) -> set[tuple[str, str, str]]:
+        return {
+            key
+            for key in keys
+            if self.db.execute("SELECT 1 FROM chunks WHERE server=? AND member=? AND chunk=?", key).fetchone() is None
+        }
 
     def detection_members(self, server: str, start: datetime, end: datetime) -> set[str]:
         return {
@@ -106,6 +188,8 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (server, int(disabled)))
 
+        self._cache_setting(server, None, disabled)
+
     def opted_out(self, server: str, member: str) -> bool:
         row = self.db.execute(
             "SELECT opted_out FROM preferences WHERE server=? AND member=?", (server, member)
@@ -121,6 +205,8 @@ class Store:
                 for row in rows:
                     self._close_lease(row, min(stamp, row["checkpoint"]))
                 self.db.execute("DELETE FROM leases WHERE server=? AND member=?", (server, member))
+
+        self._cache_setting(server, member, enabled)
 
     def ingest(
         self,

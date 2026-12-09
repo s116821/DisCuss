@@ -14,7 +14,7 @@ from filelock import FileLock, Timeout
 
 from .config import Config, ConfigError, check_private_file, load_config
 from .coordinator import Coordinator
-from .diagnostics import write_health
+from .diagnostics import HealthPublisher, health_snapshot
 from .discord_adapter import DiscordListener
 from .speech import LocalTranscriber, SpeechPipeline
 from .storage import Store
@@ -38,12 +38,8 @@ def run_application(config: Config, config_path: Path) -> int:
                 transcriber = LocalTranscriber(root, config.transcription)
             except (RuntimeError, OSError):
                 raise ConfigError("Speech runtime could not initialize; check model/native prerequisites") from None
-            store = Store(root / "statistics.sqlite3")
-            store.recover()
-            try:
+            with Store.background(root / "statistics.sqlite3") as store:
                 return asyncio.run(_run(config, store, transcriber, config_path))
-            finally:
-                store.close()
     except Timeout:
         raise ConfigError("DisCuss is already running for this state directory") from None
 
@@ -63,12 +59,13 @@ async def _run(config: Config, store: Store, transcriber: LocalTranscriber, conf
     pipeline.start()
     for worker in workers.values():
         worker.start()
-    changed_at = config_path.stat().st_mtime_ns
+    health = HealthPublisher(store)
+    changed_at = await store.run(lambda: config_path.stat().st_mtime_ns)
 
     async def report_loop() -> None:
         due = 0.0
         while True:
-            write_health(store.path.parent, coordinator)
+            health.offer(health_snapshot(coordinator))
             if time.monotonic() >= due:
                 log.info(
                     "health_summary",
@@ -102,10 +99,10 @@ async def _run(config: Config, store: Store, transcriber: LocalTranscriber, conf
                 log.error("listener_identities_stopped")
                 return 0 if any(w.setup_failed for w in workers.values()) else 1
             try:
-                modification = config_path.stat().st_mtime_ns
+                modification = await store.run(lambda: config_path.stat().st_mtime_ns)
                 if modification != changed_at:
                     changed_at = modification
-                    updated = load_config(config_path)
+                    updated = await store.run(load_config, config_path)
                     if state_path(updated, config_path).resolve() != store.path.parent.resolve():
                         raise ConfigError("Restart is required when the state directory changes")
                     await coordinator.reload(updated, datetime.now(UTC))
@@ -125,8 +122,9 @@ async def _run(config: Config, store: Store, transcriber: LocalTranscriber, conf
     finally:
         log.info("service_stopping")
         reports.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await reports
-        await coordinator.close(datetime.now(UTC))
-        write_health(store.path.parent, coordinator, running=False)
+        await asyncio.gather(reports, return_exceptions=True)
+        try:
+            await coordinator.close(datetime.now(UTC))
+        finally:
+            await health.finish(health_snapshot(coordinator, running=False))
         log.info("service_stopped")

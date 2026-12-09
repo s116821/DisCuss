@@ -230,10 +230,14 @@ class DetectionFeed:
             and server.detection_reporting.enabled
             and server.privacy.context_reporting_acknowledged
             and self.allowed(item.server, item.member)
-            and self.store.db.execute(
-                "SELECT 1 FROM chunks WHERE server=? AND member=? AND chunk=?", (item.server, item.member, item.chunk)
-            ).fetchone()
         )
+
+    async def _remove_deleted(self, items: list[Instance]) -> None:
+        keys = {(item.server, item.member, item.chunk) for item in items}
+        if keys:
+            missing = await self.store.run(self.store.missing_chunks, keys)
+            if missing:
+                self.pending = deque(i for i in self.pending if (i.server, i.member, i.chunk) not in missing)
 
     def discard(self, server: str, member: str | None = None) -> None:
         self.pending = deque(
@@ -300,10 +304,13 @@ class DetectionFeed:
             while len(self.pending) > MAX_INSTANCES or self.pending_bytes > MAX_BYTES:
                 self.pending.popleft()
                 self.dropped += 1
-        self.tick()
+        self._schedule()
 
-    def tick(self) -> None:
-        now = self.monotonic()
+    async def tick(self) -> None:
+        await self._remove_deleted(list(self.pending))
+        self._schedule()
+
+    def _prune_pending(self, now: float) -> None:
         retained = deque()
         for item in self.pending:
             policy = self.policy(item.server)
@@ -312,6 +319,10 @@ class DetectionFeed:
             elif self.permitted(item):
                 retained.append(item)
         self.pending = retained
+
+    def _schedule(self) -> None:
+        now = self.monotonic()
+        self._prune_pending(now)
         for key, items in list(self.inflight_items.items()):
             if any(i not in self.pending for i in items):
                 task = self.inflight.get(key)
@@ -367,6 +378,8 @@ class DetectionFeed:
             pages.append((page, items))
         try:
             for page, items in pages[: server.detection_reporting.max_pages_per_flush]:
+                await self._remove_deleted(items)
+                self._prune_pending(self.monotonic())
                 if (
                     self._closed
                     or not self._ready(server)

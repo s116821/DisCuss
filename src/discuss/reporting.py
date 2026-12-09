@@ -241,32 +241,47 @@ class Scheduler:
 
     async def _deliver(self, server: str, send: Callable[[str, str, int], Awaitable[str]]) -> int:
         sent = 0
-        for row in self.store.db.execute(
-            "SELECT * FROM outbox WHERE server=? AND delivered=0 ORDER BY end,period", (server,)
-        ).fetchall():
-            for index, page in enumerate(json.loads(row["pages"])):
-                live = self.store.db.execute(
-                    "SELECT 1 FROM outbox WHERE server=? AND period=? AND delivered=0", (server, row["period"])
-                ).fetchone()
-                if live is None:
-                    break
-                known = self.store.db.execute(
-                    "SELECT 1 FROM receipts WHERE server=? AND period=? AND page=?", (server, row["period"], index)
-                ).fetchone()
-                if known:
+        rows = await self.store.run(self._pending_reports, server)
+        for period, pages in rows:
+            for index, page in enumerate(pages):
+                if not await self.store.run(self._page_pending, server, period, index):
                     continue
-                message = await send(page, row["period"], index)
-                with self.store.db:
-                    self.store.db.execute(
-                        "INSERT OR IGNORE INTO receipts VALUES (?,?,?,?)", (server, row["period"], index, message)
-                    )
+                message = await send(page, period, index)
+                await self.store.run(self._record_receipt, server, period, index, message)
                 sent += 1
-            with self.store.db:
-                self.store.db.execute(
-                    "UPDATE outbox SET delivered=1,pages='[]',members='[]' WHERE server=? AND period=?",
-                    (server, row["period"]),
-                )
+            await self.store.run(self._complete, server, period)
         return sent
+
+    def _pending_reports(self, server: str) -> list[tuple[str, list[str]]]:
+        return [
+            (row["period"], json.loads(row["pages"]))
+            for row in self.store.db.execute(
+                "SELECT period,pages FROM outbox WHERE server=? AND delivered=0 ORDER BY end,period", (server,)
+            )
+        ]
+
+    def _page_pending(self, server: str, period: str, index: int) -> bool:
+        return (
+            self.store.db.execute(
+                "SELECT 1 FROM outbox WHERE server=? AND period=? AND delivered=0 "
+                "AND NOT EXISTS (SELECT 1 FROM receipts WHERE server=? AND period=? AND page=?)",
+                (server, period, server, period, index),
+            ).fetchone()
+            is not None
+        )
+
+    def _record_receipt(self, server: str, period: str, index: int, message: str) -> None:
+        with self.store.db:
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO receipts SELECT server,period,?,? FROM outbox WHERE server=? AND period=?",
+                (index, message, server, period),
+            )
+
+    def _complete(self, server: str, period: str) -> None:
+        with self.store.db:
+            self.store.db.execute(
+                "UPDATE outbox SET delivered=1,pages='[]',members='[]' WHERE server=? AND period=?", (server, period)
+            )
 
     def prune(self, server: Server, now: datetime) -> bool:
         enabled = server.leaderboards.reports.enabled_periods()
