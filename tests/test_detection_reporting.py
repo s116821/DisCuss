@@ -118,7 +118,7 @@ def test_immediate_digest_speaker_separation_and_idempotence(tmp_path: Path) -> 
         assert pages[0].startswith("“") and "Detected speech" not in pages[0]
         assert " — Stark," in pages[0] and " — Other," in pages[0]
         add(store, feed, "a")
-        feed.tick()
+        await feed.tick()
         await asyncio.sleep(0)
         assert len(pages) == 1 and not feed.pending
         assert store.db.execute("SELECT count(*) FROM events").fetchone()[0] == 4
@@ -145,14 +145,14 @@ def test_interval_empty_windows_and_bounded_queue(tmp_path: Path) -> None:
         await asyncio.sleep(0)
         assert not pages and len(feed.pending) == 2 and feed.dropped == 1
         clock[0] = 59
-        feed.tick()
+        await feed.tick()
         assert not pages
         clock[0] = 60
-        feed.tick()
+        await feed.tick()
         await asyncio.sleep(0.02)
         assert len(pages) == 1 and pages[0].count(" — Member,") == 2
         clock[0] = 120
-        feed.tick()
+        await feed.tick()
         await asyncio.sleep(0)
         assert len(pages) == 1
         await feed.close()
@@ -179,11 +179,11 @@ def test_pagination_partial_retry_and_no_local_quote_storage(tmp_path: Path) -> 
         for number in range(40):
             add(store, feed, str(number), member=str(100 + number), text="UNRELATEDMARKER violet **@everyone**")
         clock[0] = 60
-        feed.tick()
+        await feed.tick()
         await asyncio.wait_for(feed.tasks["1"], 2)
         assert len(pages) == 1 and feed.failures == 1 and feed.pending
         clock[0] = 70
-        feed.tick()
+        await feed.tick()
         await asyncio.wait_for(feed.tasks["1"], 2)
         assert len(pages) > 1 and all(units(page) <= 1900 for page in pages)
         assert sum(page.count(" — Member-") for page in pages) == 40
@@ -204,11 +204,11 @@ def test_expiry_backing_deletion_and_shutdown_discard(tmp_path: Path) -> None:
         config, store, clock, feed = clocked_feed(tmp_path, interval=60)
         add(store, feed, "a")
         store.delete_member("1", "100")
-        feed.tick()
+        await feed.tick()
         assert not feed.pending
         add(store, feed, "b")
         clock[0] = config.servers[0].detection_reporting.max_pending_age_seconds
-        feed.tick()
+        await feed.tick()
         assert not feed.pending and feed.expired == 1
         add(store, feed, "c")
         assert feed.pending
@@ -296,11 +296,10 @@ def test_primary_channel_fallback_override_and_safe_sdk_arguments(tmp_path: Path
 
 
 def test_departed_speaker_keeps_capture_name_through_digest_retry(tmp_path: Path) -> None:
-    async def run() -> None:
+    async def run(store: Store) -> None:
         cfg = configured(interval=60)
         cfg.transcription.minimum_chunk_seconds = 0.02
         cfg.servers[0].profanity.custom_words = ["violet"]
-        store = Store(tmp_path / "statistics.sqlite3")
         pipeline = SpeechPipeline(cfg, store, Transcriber())
         feed = pipeline.detection_feed
         clock = 0
@@ -323,7 +322,7 @@ def test_departed_speaker_keeps_capture_name_through_digest_retry(tmp_path: Path
                 while not feed.pending:
                     await asyncio.sleep(0.001)
             for clock in (60, 70):
-                feed.tick()
+                await feed.tick()
                 await feed.tasks["1"]
             pages = [call.args[1] for call in send.await_args_list]
             assert len(pages) == 2 and pages[0] == pages[1]
@@ -331,9 +330,9 @@ def test_departed_speaker_keeps_capture_name_through_digest_retry(tmp_path: Path
             assert not feed.pending
         finally:
             await pipeline.close()
-            store.close()
 
-    asyncio.run(run())
+    with Store.background(tmp_path / "statistics.sqlite3") as store:
+        asyncio.run(run(store))
 
 
 def test_pipeline_new_counts_only_and_report_work_is_independent(tmp_path: Path) -> None:
@@ -407,18 +406,18 @@ def test_page_budget_drains_one_digest_and_defers_new_interval_items(tmp_path: P
         for number in range(40):
             add(store, feed, str(number), member=str(100 + number))
         clock[0] = 60
-        feed.tick()
+        await feed.tick()
         await asyncio.sleep(0.02)
         assert len(pages) == 1 and feed.pending
         clock[0] = 61
         add(store, feed, "new", member="999")
         for _ in range(10):
-            feed.tick()
+            await feed.tick()
             await asyncio.sleep(0.01)
         assert sum(page.count(" — Member-") for page in pages) == 40
         assert [i.member for i in feed.pending] == ["999"]
         clock[0] = 121
-        feed.tick()
+        await feed.tick()
         await asyncio.sleep(0.02)
         assert "Member-999" in pages[-1] and not feed.pending
         await feed.close()
@@ -434,7 +433,7 @@ def test_byte_limit_and_missing_publisher_do_not_affect_counts(tmp_path: Path) -
         add(store, feed, str(number))
     assert feed.pending_bytes <= 1024 and feed.dropped > 0
     clock[0] = 60
-    feed.tick()  # no bound publisher: no network attempt and no counting failure
+    asyncio.run(feed.tick())  # no bound publisher: no network attempt and no counting failure
     assert feed.pending and not feed.tasks and feed.failures == 0
     assert store.db.execute("SELECT count(*) FROM events").fetchone()[0] == 20
     store.close()

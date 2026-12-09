@@ -164,15 +164,20 @@ class DiscordListener:
                 policy.monitoring_enabled
                 and self.capture_ready(server_id)
                 and self.pipeline.ready
-                and not self.store.disabled(server_id)
+                and not self.store.capture_blocked(server_id)
             )
             if self.client.user is not None and member.id == self.client.user.id and after.channel is None:
                 healthy = False
-            self.store.monitor(
+            await self.store.run(
+                self.store.monitor,
                 self.name,
                 server_id,
                 channel_id or "0",
-                [m.member_id for m in occupants if not m.is_bot and m.can_transmit],
+                [
+                    m.member_id
+                    for m in occupants
+                    if not m.is_bot and m.can_transmit and not self.store.capture_blocked(server_id, m.member_id)
+                ],
                 datetime.now(UTC),
                 healthy=healthy,
                 excluded=policy.privacy.excluded_member_ids,
@@ -511,8 +516,8 @@ class DiscordListener:
                 if parsed is None:
                     continue
                 quote, speaker, at = parsed
-                if start <= at < end and belongs(
-                    speaker, at, str(member.id), member.display_name, self.store, server.server_id
+                if start <= at < end and await self.store.run(
+                    belongs, speaker, at, str(member.id), member.display_name, self.store, server.server_id
                 ):
                     rows.append(
                         f"“{quote}” — {safe_text(member.display_name, 64)}, "
@@ -577,7 +582,7 @@ class DiscordListener:
             window = window_at(datetime.now(UTC), server.leaderboards.timezone, period)
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True)
-            board = standings(self.store, server.server_id, window, server.leaderboards)
+            board = await self.store.run(standings, self.store, server.server_id, window, server.leaderboards)
             await self.resolve_members(server.server_id, {r.member_id for r in board.total + board.scaled})
             await self._reply(
                 interaction,
@@ -602,7 +607,9 @@ class DiscordListener:
                 return
             window = window_at(datetime.now(UTC), server.leaderboards.timezone, period)
             target = str(member.id)
-            counts = self.store.counts(server.server_id, window.start, window.end).get(target, {})
+            counts = (await self.store.run(self.store.counts, server.server_id, window.start, window.end)).get(
+                target, {}
+            )
             await self._reply(
                 interaction, render_word_counts(window, counts, member.display_name, server.leaderboards.timezone)
             )
@@ -614,8 +621,8 @@ class DiscordListener:
                 await self._reply(interaction, ["This command requires a configured Discord server."])
                 return
             member = str(interaction.user.id)
-            self.store.set_opt_out(server.server_id, member, True, datetime.now(UTC))
             self.pipeline.discard(server.server_id, member)
+            await self.store.set_restriction(server.server_id, member, True, datetime.now(UTC))
             await self._reply(
                 interaction,
                 ["You are opted out. Collected results and posted reports remain; opt_in resumes participation."],
@@ -627,7 +634,7 @@ class DiscordListener:
             if server is None:
                 await self._reply(interaction, ["This command requires a configured Discord server."])
                 return
-            self.store.set_opt_out(server.server_id, str(interaction.user.id), False, datetime.now(UTC))
+            await self.store.set_restriction(server.server_id, str(interaction.user.id), False, datetime.now(UTC))
             await self._reply(
                 interaction, ["Opt-out preference cleared. Server exclusions and monitoring policy still apply."]
             )
@@ -638,9 +645,9 @@ class DiscordListener:
             if server is None or not permitted_admin(interaction):
                 await self._reply(interaction, ["Server administrator permission is required."])
                 return
-            self.store.set_disabled(server.server_id, not enabled)
             if not enabled:
                 self.pipeline.discard(server.server_id)
+            await self.store.set_restriction(server.server_id, None, not enabled, datetime.now(UTC))
             await self._reply(interaction, ["Monitoring preference saved; configuration/privacy policy still applies."])
 
         @self.commands.command(name="status", description="Administrator: view local listener and pipeline readiness")

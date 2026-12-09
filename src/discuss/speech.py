@@ -247,9 +247,9 @@ class SpeechPipeline:
         return (
             policy is not None
             and policy.monitoring_enabled
-            and not self.store.disabled(server)
+            and not self.store.capture_blocked(server)
             and member not in policy.privacy.excluded_member_ids
-            and not self.store.opted_out(server, member)
+            and not self.store.capture_blocked(server, member)
         )
 
     def submit(self, chunk: SpeechChunk) -> bool:
@@ -317,7 +317,8 @@ class SpeechPipeline:
                 ]
                 match_times = [token_times[m.token_start] for m in matches]
                 if chunk.chunk_id not in self._discarded and self.allowed(chunk.server_id, chunk.member_id):
-                    added = self.store.ingest(
+                    added = await self.store.run(
+                        self.store.ingest,
                         chunk.server_id,
                         chunk.member_id,
                         chunk.channel_id,
@@ -327,7 +328,11 @@ class SpeechPipeline:
                         lexicon,
                         detection_times=match_times,
                     )
-                    if added:
+                    if (
+                        added
+                        and chunk.chunk_id not in self._discarded
+                        and self.allowed(chunk.server_id, chunk.member_id)
+                    ):
                         self.playback.offer(policy, chunk, words, matches)
                         try:
                             self.detection_feed.offer(
