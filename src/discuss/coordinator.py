@@ -298,7 +298,7 @@ class Coordinator:
                             "assignment_connected",
                             extra={"server": server.server_id, "identity": worker.name, "channel": target},
                         )
-                    except Exception:
+                    except (Exception, asyncio.CancelledError):
                         await sink.close("assignment failed")
                         raise
             channel = target or current
