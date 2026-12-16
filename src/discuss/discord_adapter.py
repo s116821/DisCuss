@@ -9,7 +9,7 @@ import logging
 import socket
 import ssl
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -90,6 +90,71 @@ class MemberSink:
 
     async def close(self, reason: str) -> None:
         await self.sink.close(reason)
+
+
+class ManagedVoiceClient(VoiceRecvClient):
+    """Fence the previous session before Discord can register its successor."""
+
+    def __init__(self, client: discord.Client, channel: discord.abc.Connectable) -> None:
+        super().__init__(client, channel)
+        self._retiring = False
+        self._updates: set[asyncio.Task] = set()
+
+    @contextlib.contextmanager
+    def _track_update(self) -> Generator[None, None, None]:
+        # Gateway callbacks can start a fresh connector after awaiting socket
+        # closure, even when the previous poller is already gone.
+        task = asyncio.current_task()
+        assert task is not None
+        self._updates.add(task)
+        try:
+            yield
+        finally:
+            self._updates.discard(task)
+
+    def _retire(self) -> list[asyncio.Task]:
+        self._retiring = True
+        # discord.py 2.7.1's public disconnect leaves the poller alive during
+        # reconnect. Its timeout can send a leave for the *next* session.
+        tasks = [
+            task
+            for task in (self._connection._runner, self._connection._connector, *self._updates)
+            if task is not None and task is not asyncio.current_task() and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        return tasks
+
+    async def disconnect(self, *, force: bool = False) -> None:
+        tasks = self._retire()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.guild.voice_client is self:
+            await super().disconnect(force=force)
+
+    def cleanup(self) -> None:
+        # The SDK can also initiate cleanup from a gateway event. Its cache
+        # removal is keyed only by server, so a late cleanup must be harmless.
+        self._retire()
+        if self.guild.voice_client is self:
+            super().cleanup()
+        else:
+            self.stop()
+
+    async def on_voice_server_update(self, data: Mapping[str, object]) -> None:
+        if not self._retiring:
+            with self._track_update():
+                await super().on_voice_server_update(data)
+
+    async def on_voice_state_update(self, data: Mapping[str, object]) -> None:
+        # A forced disconnect still waits for the leave acknowledgement.
+        if not self._retiring or (
+            self.guild.voice_client is self
+            and self._connection._expecting_disconnect
+            and data.get("channel_id") is None
+        ):
+            with self._track_update():
+                await super().on_voice_state_update(data)
 
 
 class DiscordListener:
@@ -327,7 +392,7 @@ class DiscordListener:
         if self._voice(server) is not None:
             await self.release(server)
         log.info("voice_join_requested", extra={"identity": self.name, "server": instance.name, "channel": target.name})
-        voice = await target.connect(cls=VoiceRecvClient, self_deaf=False, timeout=20)
+        voice = await target.connect(cls=ManagedVoiceClient, self_deaf=False, timeout=20)
         self._expected_channels[server] = channel
         try:
             voice.listen(MemberSink(self.client, sink, server, channel), decode_pcm=True)

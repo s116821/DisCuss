@@ -309,6 +309,54 @@ def test_head_hunt_timing_idle_fixed_reload_and_identity_recovery(tmp_path: Path
     asyncio.run(run())
 
 
+def test_voice_recovery_grace_stall_and_policy_override(tmp_path: Path) -> None:
+    async def run() -> None:
+        cfg = config()
+        db = Store(tmp_path / "state.sqlite3")
+        pipeline = SpeechPipeline(cfg, db, Transcriber())
+        worker = Worker("primary", {"1": [presence("10", "100")]})
+        coordinator = Coordinator(cfg, db, pipeline, {"primary": worker})
+        pipeline.start()
+
+        async def tick(seconds: float) -> None:
+            now = moment() + timedelta(seconds=seconds)
+            coordinator.clock = lambda: now
+            await coordinator.tick(now, seconds, include_reports=False)
+            assert not coordinator.errors
+
+        try:
+            await tick(0)
+            original = worker.sinks["1"]
+            assert db.db.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 1
+            worker.connected_flag = False
+            await tick(1)
+            assert db.db.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+            worker.connected_flag = True
+            await tick(3)
+            assert worker.sinks["1"] is original and not worker.released
+            assert db.db.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 1
+
+            # A fresh interruption gets its own deadline, even after an earlier recovery.
+            worker.connected_flag = False
+            await tick(4)
+            await tick(8.99)
+            assert worker.sinks["1"] is original and not worker.released
+            await tick(9)
+            assert worker.sinks["1"] is not original and worker.released == ["1"]
+            assert len(pipeline.segmenters) == 1
+
+            await tick(10)
+            worker.occupants["1"] = []
+            await tick(11)
+            assert worker.released == ["1", "1"] and not worker.assigned
+            assert not pipeline.segmenters
+        finally:
+            await coordinator.close(moment() + timedelta(seconds=12))
+            db.close()
+
+    asyncio.run(run())
+
+
 def test_primary_command_authorization_privacy_and_secondary_routing(tmp_path: Path) -> None:
     async def run() -> None:
         cfg = config()
