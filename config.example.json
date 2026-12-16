@@ -81,6 +81,7 @@
     "device": "cpu",
     "compute_type": "int8",
     "cpu_threads": 2,
+    "workers": 2,
     "language": "en",
     "max_queue": 8,
     "max_speakers": 64,

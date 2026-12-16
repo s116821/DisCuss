@@ -129,6 +129,7 @@ def evaluate(root: Path) -> dict:
             "device": settings.device,
             "compute_type": settings.compute_type,
             "cpu_threads": settings.cpu_threads,
+            "workers": settings.workers,
             "model_load_seconds": model_load,
             "peak_resident_bytes": peak[0],
             "python_process_id": process.pid,

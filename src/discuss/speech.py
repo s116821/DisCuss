@@ -79,7 +79,7 @@ class LocalTranscriber:
             device=settings.device,
             compute_type=settings.compute_type,
             cpu_threads=settings.cpu_threads,
-            num_workers=1,
+            num_workers=settings.workers,
             local_files_only=True,
         )
 
@@ -206,6 +206,13 @@ class Segmenter:
             self.dropped += 1
 
 
+@dataclass(slots=True)
+class _Recognition:
+    chunk: SpeechChunk
+    future: asyncio.Future[tuple[list[SpeechWord], float]]
+    discarded: bool = False
+
+
 class SpeechPipeline:
     def __init__(self, config: Config, store: Store, transcriber: Transcriber) -> None:
         self.config, self.store, self.transcriber = config, store, transcriber
@@ -216,10 +223,8 @@ class SpeechPipeline:
         self.segmenters: set[Segmenter] = set()
         self._event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        self._future: asyncio.Future[list[SpeechWord]] | None = None
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local-speech")
-        self._active: SpeechChunk | None = None
-        self._discarded: set[str] = set()
+        self._executor = ThreadPoolExecutor(max_workers=config.transcription.workers, thread_name_prefix="local-speech")
+        self._pending: deque[_Recognition] = deque()
         self._closing = False
         self._failed = False
         self.dropped = self.failures = self.processed = 0
@@ -233,6 +238,10 @@ class SpeechPipeline:
             and not self._failed
             and len(self.queue) < self.config.transcription.max_queue
         )
+
+    @property
+    def in_flight(self) -> int:
+        return len(self._pending)
 
     @property
     def buffered_bytes(self) -> int:
@@ -264,8 +273,7 @@ class SpeechPipeline:
 
     def watermark(self, now: datetime) -> datetime:
         points = [c.started_at for c in self.queue]
-        if self._active is not None:
-            points.append(self._active.started_at)
+        points.extend(job.chunk.started_at for job in self._pending)
         points.extend(s.watermark for s in self.segmenters if s.watermark is not None)
         return min([now, *points])
 
@@ -277,12 +285,9 @@ class SpeechPipeline:
     def discard(self, server: str, member: str | None = None) -> None:
         self.detection_feed.discard(server, member)
         self.playback.discard(server, member)
-        if (
-            self._active is not None
-            and self._active.server_id == server
-            and (member is None or self._active.member_id == member)
-        ):
-            self._discarded.add(self._active.chunk_id)
+        for job in self._pending:
+            if job.chunk.server_id == server and (member is None or job.chunk.member_id == member):
+                job.discarded = True
         self.queue = deque(
             c for c in self.queue if not (c.server_id == server and (member is None or c.member_id == member))
         )
@@ -292,62 +297,31 @@ class SpeechPipeline:
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="speech-pipeline")
 
-    async def _run(self) -> None:
+    def _recognize(self, chunk: SpeechChunk) -> tuple[list[SpeechWord], float]:
+        started = time.perf_counter()
+        words = self.transcriber.transcribe(chunk)
+        return words, time.perf_counter() - started
+
+    def _dispatch(self) -> None:
         loop = asyncio.get_running_loop()
-        while not self._closing or self.queue:
-            if not self.queue:
+        # Completed results still occupy a slot until publication, even behind a slow first job.
+        while self.queue and self.in_flight < self.config.transcription.workers:
+            chunk = self.queue.popleft()
+            if self.allowed(chunk.server_id, chunk.member_id):
+                future = loop.run_in_executor(self._executor, self._recognize, chunk)
+                future.add_done_callback(lambda _: self._event.set())
+                self._pending.append(_Recognition(chunk, future))
+
+    async def _run(self) -> None:
+        while not self._closing or self._pending:
+            self._dispatch()
+            if not self._pending or not self._pending[0].future.done():
+                # New arrivals can fill idle slots while an earlier recognition is running.
                 self._event.clear()
                 await self._event.wait()
                 continue
-            chunk = self.queue.popleft()
-            if not self.allowed(chunk.server_id, chunk.member_id):
-                continue
-            self._active = chunk
             try:
-                inference_start = time.perf_counter()
-                self._future = loop.run_in_executor(self._executor, self.transcriber.transcribe, chunk)
-                words = await asyncio.shield(self._future)
-                self.last_inference_seconds = time.perf_counter() - inference_start
-                policy = next(s for s in self.config.servers if s.server_id == chunk.server_id)
-                lexicon = Lexicon(policy.profanity.use_builtin_list, policy.profanity.custom_words)
-                text = " ".join(w.text for w in words)
-                matches = lexicon.matches(text)
-                token_times = [
-                    chunk.started_at + timedelta(seconds=max(0, w.start_seconds)) for w in words for _ in tokens(w.text)
-                ]
-                match_times = [token_times[m.token_start] for m in matches]
-                if chunk.chunk_id not in self._discarded and self.allowed(chunk.server_id, chunk.member_id):
-                    added = await self.store.run(
-                        self.store.ingest,
-                        chunk.server_id,
-                        chunk.member_id,
-                        chunk.channel_id,
-                        chunk.chunk_id,
-                        chunk.started_at,
-                        text,
-                        lexicon,
-                        detection_times=match_times,
-                    )
-                    if (
-                        added
-                        and chunk.chunk_id not in self._discarded
-                        and self.allowed(chunk.server_id, chunk.member_id)
-                    ):
-                        self.playback.offer(policy, chunk, words, matches)
-                        try:
-                            self.detection_feed.offer(
-                                chunk.server_id,
-                                chunk.channel_id,
-                                chunk.member_id,
-                                chunk.chunk_id,
-                                text,
-                                matches,
-                                match_times,
-                                speaker_name=chunk.speaker_name,
-                            )
-                        except Exception:
-                            self.detection_feed.failures += 1
-                            logging.getLogger(__name__).warning("detection_queue_failed", exc_info=True)
+                await self._publish(self._pending[0])
                 self.processed += 1
                 if self._failed:
                     logging.getLogger(__name__).info("speech_processing_recovered")
@@ -358,26 +332,66 @@ class SpeechPipeline:
                 self.failures += 1
                 self._failed = True
             finally:
-                self._discarded.discard(chunk.chunk_id)
-                self._active = None
-                if self._future is not None and self._future.done():
-                    self._future = None
+                self._pending.popleft()
+
+    async def _publish(self, job: _Recognition) -> None:
+        words, self.last_inference_seconds = job.future.result()
+        chunk = job.chunk
+        if job.discarded or not self.allowed(chunk.server_id, chunk.member_id):
+            return
+        policy = next(s for s in self.config.servers if s.server_id == chunk.server_id)
+        lexicon = Lexicon(policy.profanity.use_builtin_list, policy.profanity.custom_words)
+        text = " ".join(w.text for w in words)
+        matches = lexicon.matches(text)
+        token_times = [
+            chunk.started_at + timedelta(seconds=max(0, w.start_seconds)) for w in words for _ in tokens(w.text)
+        ]
+        match_times = [token_times[m.token_start] for m in matches]
+        added = await self.store.run(
+            self.store.ingest,
+            chunk.server_id,
+            chunk.member_id,
+            chunk.channel_id,
+            chunk.chunk_id,
+            chunk.started_at,
+            text,
+            lexicon,
+            detection_times=match_times,
+        )
+        if not added or job.discarded or not self.allowed(chunk.server_id, chunk.member_id):
+            return
+        self.playback.offer(policy, chunk, words, matches)
+        try:
+            self.detection_feed.offer(
+                chunk.server_id,
+                chunk.channel_id,
+                chunk.member_id,
+                chunk.chunk_id,
+                text,
+                matches,
+                match_times,
+                speaker_name=chunk.speaker_name,
+            )
+        except Exception:
+            self.detection_feed.failures += 1
+            logging.getLogger(__name__).warning("detection_queue_failed", exc_info=True)
 
     async def close(self) -> None:
         self._closing = True
+        self.queue.clear()
+        self._event.set()
         for server in self.config.servers:
             self.playback.discard(server.server_id, force=True)
         await self.detection_feed.close()
-        self.queue.clear()
         for segmenter in self.segmenters:
             segmenter.buffers.clear()
-        self._event.set()
         if self._task is not None:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-        if self._future is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(self._future)
+        # Cancelling the dispatcher cannot stop work already running in native threads.
+        if self._pending:
+            await asyncio.gather(*(job.future for job in self._pending), return_exceptions=True)
+            self._pending.clear()
         self._executor.shutdown(wait=True, cancel_futures=True)
 
 

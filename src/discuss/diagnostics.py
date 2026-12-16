@@ -21,6 +21,8 @@ def health_snapshot(coordinator: Coordinator, *, running: bool = True) -> dict:
         "running": running,
         "speech_ready": pipeline.ready and running,
         "queue_depth": len(pipeline.queue),
+        "speech_workers": pipeline.config.transcription.workers,
+        "in_flight_chunks": pipeline.in_flight,
         "oldest_capture_age_seconds": round(pipeline.oldest_capture_age_seconds, 2),
         "last_inference_seconds": round(pipeline.last_inference_seconds, 2),
         "playback_started": pipeline.playback.played,

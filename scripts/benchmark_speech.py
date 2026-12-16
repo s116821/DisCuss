@@ -59,6 +59,7 @@ def benchmark(state: Path, audio: Path, word: str, repetitions: int) -> dict:
             "device": settings.device,
             "compute_type": settings.compute_type,
             "cpu_threads": settings.cpu_threads,
+            "workers": settings.workers,
             "audio_seconds": len(pcm) / 192000,
             "model_load_seconds": load_seconds,
             "peak_resident_bytes": peak[0],

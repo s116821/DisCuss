@@ -8,6 +8,14 @@ Use server terminology in all operator interfaces. bots declares each identity/t
 
 Linux config requires 0600 permissions. Windows preflight rejects broad Everyone/Authenticated Users/Users read grants; restrict NTFS access to the runtime identity, SYSTEM and administrators. The [native installers](https://github.com/s116821/DisCuss/blob/main/scripts/deploy/INSTALL.md) establish deployment ACLs and boot startup. State paths resolve relative to the config document; production state should be external, e.g. /var/lib/discuss or ProgramData/DisCuss/state.
 
+## Speech workers
+
+Set `transcription.workers` to an integer from 1 through 8 and restart the service. An existing configuration that omits this field uses two workers. Set it to 1 to process one chunk at a time.
+
+The pool serves all speakers and servers. Each worker can use `transcription.cpu_threads` CPU threads (default 2). Extra workers can reduce queue delays if the host has spare capacity. They can also consume more CPU and memory. Compare dropped chunks, oldest capture age and process memory under similar loads before increasing concurrency.
+
+`transcription.max_queue` limits **waiting** chunks independently. The defaults allow eight waiting chunks plus up to two in flight. A full queue rejects new chunks. The service records results in submission order, so a slower earlier chunk can delay a faster one.
+
 ## Policy defaults
 
 Top-level `logging.level` defaults to `"INFO"`; choose `"WARNING"` or `"ERROR"` for quieter diagnostics. INFO includes all three supported levels. See [native service logs and queries](logging.md).
