@@ -233,6 +233,7 @@ class Transcription(Model):
     device: Literal["cpu", "cuda"] = "cpu"
     compute_type: Literal["int8", "float16", "int8_float16", "float32"] = "int8"
     cpu_threads: int = Field(default=2, ge=1, le=64)
+    workers: int = Field(default=2, ge=1, le=8)
     language: str | None = "en"
     max_queue: int = Field(default=8, ge=1, le=128)
     max_speakers: int = Field(default=64, ge=1, le=128)

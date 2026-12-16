@@ -519,6 +519,13 @@
           "title": "Cpu Threads",
           "type": "integer"
         },
+        "workers": {
+          "default": 2,
+          "maximum": 8,
+          "minimum": 1,
+          "title": "Workers",
+          "type": "integer"
+        },
         "language": {
           "anyOf": [
             {

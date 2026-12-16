@@ -167,10 +167,11 @@ def test_local_backend_uses_local_files_and_native_resampling(tmp_path: Path, mo
 
     monkeypatch.setattr("discuss.speech.verify_model", lambda state, settings: tmp_path)
     monkeypatch.setattr(faster_whisper, "WhisperModel", Model)
-    transcriber = LocalTranscriber(tmp_path, Transcription())
+    transcriber = LocalTranscriber(tmp_path, Transcription(workers=3))
     chunk = SpeechChunk("1", "10", "100", "chunk", moment(), bytes(38400))
     assert transcriber.transcribe(chunk) == [SpeechWord("violet", 0.1, 0.9, 0.5)]
     assert calls["loading"]["local_files_only"] is True
+    assert calls["loading"]["num_workers"] == 3
     assert calls["samples"] == 3200
 
 
@@ -274,6 +275,11 @@ def test_head_hunt_timing_idle_fixed_reload_and_identity_recovery(tmp_path: Path
             await coordinator.tick(now, monotonic)
 
         start = moment()
+        resized = cfg.model_copy(deep=True)
+        resized.transcription.workers = 1
+        with pytest.raises(ValueError, match="Restart is required"):
+            await coordinator.reload(resized, start)
+        assert pipeline.config.transcription.workers == 2
         await tick(start, 0)
         assert primary.assigned == {"1": "10"} and primary.notices == ["1"]
         await tick(start + timedelta(seconds=1), 1)
@@ -537,6 +543,8 @@ def test_local_health_without_credentials_and_intentional_setup_exit(tmp_path: P
     coordinator = Coordinator(cfg, db, pipeline, {"primary": Worker("primary", {})})
     write_snapshot(tmp_path, health_snapshot(coordinator, running=False))
     text = (tmp_path / "health.json").read_text()
+    assert json.loads(text)["speech_workers"] == 2
+    assert json.loads(text)["in_flight_chunks"] == 0
     assert cfg.bots[0].token.get_secret_value() not in text and "pcm" not in text
     assert main(["status", "--state-dir", str(tmp_path)]) == 1
     assert main(["--config", str(tmp_path / "missing.json"), "run"]) == 0
