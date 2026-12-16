@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 import discord
 from discord import app_commands
+from discord.voice_state import ConnectionFlowState
 from discord_voice_reception import AudioFrame, VoiceRecvClient
 
 from .calendar import window_at
@@ -131,6 +132,13 @@ class ManagedVoiceClient(VoiceRecvClient):
             await asyncio.gather(*tasks, return_exceptions=True)
         if self.guild.voice_client is self:
             await super().disconnect(force=force)
+        else:
+            # A fresh gateway READY forgets voice clients without closing
+            # them. Release local resources without issuing a server-wide leave.
+            await self.stop_listening("gateway reset")
+            self.stop()
+            await self._connection.soft_disconnect(with_state=ConnectionFlowState.disconnected)
+            self._connection._socket_reader.stop()
 
     def cleanup(self) -> None:
         # The SDK can also initiate cleanup from a gateway event. Its cache
@@ -172,7 +180,7 @@ class DiscordListener:
         self._closing = False
         self.setup_failed = False
         self._startup_failures = 0
-        self._expected_channels: dict[str, str] = {}
+        self._assignments: dict[str, tuple[str, ManagedVoiceClient]] = {}
         self._name_cache: dict[str, tuple[float, str]] = {}
         self._name_slots = asyncio.Semaphore(4)
         self._add_commands()
@@ -344,6 +352,9 @@ class DiscordListener:
 
     def current_channel(self, server: str) -> str | None:
         voice = self._voice(server)
+        if voice is None and server in self._assignments:
+            # Keep an uncached session visible to reconciliation until release.
+            voice = self._assignments[server][1]
         return str(voice.channel.id) if voice else None
 
     def connected(self, server: str) -> bool:
@@ -352,7 +363,7 @@ class DiscordListener:
             voice is not None
             and voice.is_connected()
             and self.ready(server)
-            and str(voice.channel.id) == self._expected_channels.get(server)
+            and self._assignments.get(server) == (str(voice.channel.id), voice)
         )
 
     def capture_ready(self, server: str) -> bool:
@@ -389,13 +400,21 @@ class DiscordListener:
         target = instance.get_channel(int(channel)) if instance else None
         if instance is None or not isinstance(target, discord.VoiceChannel):
             raise ValueError("Configured voice channel is unavailable")
-        if self._voice(server) is not None:
+        if server in self._assignments or self._voice(server) is not None:
             await self.release(server)
         log.info("voice_join_requested", extra={"identity": self.name, "server": instance.name, "channel": target.name})
-        voice = await target.connect(cls=ManagedVoiceClient, self_deaf=False, timeout=20)
-        self._expected_channels[server] = channel
+        try:
+            voice = await target.connect(cls=ManagedVoiceClient, self_deaf=False, timeout=20)
+        except asyncio.CancelledError as error:
+            # An external leave can cancel only the SDK connector. Report a
+            # failed assignment in that case, while propagating real shutdown.
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            raise ConnectionError("Voice connection interrupted during handshake") from error
         try:
             voice.listen(MemberSink(self.client, sink, server, channel), decode_pcm=True)
+            self._assignments[server] = (channel, voice)
             log.info(
                 "voice_capture_ready", extra={"identity": self.name, "server": instance.name, "channel": target.name}
             )
@@ -406,8 +425,8 @@ class DiscordListener:
 
     async def release(self, server: str) -> None:
         self.pipeline.playback.discard(server)
-        self._expected_channels.pop(server, None)
-        voice = self._voice(server)
+        assignment = self._assignments.pop(server, None)
+        voice = assignment[1] if assignment else self._voice(server)
         if voice is not None:
             log.info(
                 "voice_leave_requested", extra={"identity": self.name, "server": server, "channel": voice.channel.name}
@@ -765,6 +784,7 @@ class DiscordListener:
 
     async def close(self) -> None:
         self._closing = True
+        await asyncio.gather(*(self.release(server) for server in self._assignments), return_exceptions=True)
         await self.client.close()
         if self._task is not None:
             self._task.cancel()

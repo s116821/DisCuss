@@ -9,7 +9,9 @@ import discord
 import pytest
 from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 
+from discuss.coordinator import Coordinator
 from test_gateway_recovery import gateway_error, listener
+from test_runtime import moment
 
 
 def register_server(client):
@@ -23,10 +25,59 @@ def register_server(client):
     return server
 
 
+@pytest.mark.parametrize("external_drop", [True, False])
+def test_interrupted_initial_join_releases_sink_and_only_retries_on_failure(tmp_path, monkeypatch, external_drop):
+    async def run():
+        worker, store = listener(tmp_path / "state.sqlite3")
+        started = asyncio.Event()
+        joins = []
+
+        async def change_voice_state(server, *, channel, **kwargs):
+            if channel:
+                joins.append(channel.id)
+                started.set()
+                if not external_drop:
+                    return
+            asyncio.create_task(server.voice_client.on_voice_state_update({"channel_id": None}))
+
+        monkeypatch.setattr("discord.voice_state.SocketReader", Mock())
+        monkeypatch.setattr(discord.Guild, "change_voice_state", change_voice_state)
+        monkeypatch.setattr(worker, "channels", lambda server: [])
+        coordinator = Coordinator(worker.config, store, worker.pipeline, {worker.name: worker}, clock=moment)
+
+        async def reconcile(second):
+            await coordinator._reconcile(worker, worker.config.servers[0], "10", moment(), second)
+
+        with closing(store):
+            async with worker.client:
+                register_server(worker.client)
+                attempt = asyncio.create_task(reconcile(1))
+                await asyncio.wait_for(started.wait(), 2)
+                if external_drop:
+                    await asyncio.wait_for(attempt, 2)
+                    await reconcile(2)
+                    assert joins == [10]
+                    await reconcile(11)
+                    assert joins == [10, 10]
+                else:
+                    attempt.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await attempt
+                    assert not coordinator.errors
+                assert not worker.pipeline.segmenters
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     ("recovery", "expected_requests"),
-    [("poller", [10, None, 10, None, 10]), ("connector", [10, 10, None, 10]), ("server_update", [10, None, 10])],
-    ids=["poller", "connector", "server_update"],
+    [
+        ("poller", [10, None, 10, None, 10]),
+        ("connector", [10, 10, None, 10]),
+        ("server_update", [10, None, 10]),
+        ("gateway_reset", [10, 10]),
+    ],
+    ids=["poller", "connector", "server_update", "gateway_reset"],
 )
 def test_expired_voice_retry_cannot_disconnect_replacement(tmp_path, monkeypatch, recovery, expected_requests):
     async def run():
@@ -81,7 +132,13 @@ def test_expired_voice_retry_cannot_disconnect_replacement(tmp_path, monkeypatch
                 await worker.assign("1", "10", worker.pipeline.new_sink())
                 original = server.voice_client
                 connection = original._connection
-                if recovery == "poller":
+                if recovery == "gateway_reset":
+                    task = connection._runner
+                    # A fresh gateway READY clears the voice registry without disconnecting.
+                    worker.client._connection.clear(views=False)
+                    server = register_server(worker.client)
+                    retrying.set()
+                elif recovery == "poller":
                     closures.put_nowait(1006)
                     task = connection._runner
                 elif recovery == "connector":
@@ -99,10 +156,13 @@ def test_expired_voice_retry_cannot_disconnect_replacement(tmp_path, monkeypatch
                 await asyncio.wait_for(retrying.wait(), 2)
                 assert not worker.connected("1")
 
-                await worker.release("1")
-                retired_before_join = task.done()
+                if recovery != "gateway_reset":
+                    await worker.release("1")
+                    assert task.done()
                 await worker.assign("1", "10", worker.pipeline.new_sink())
                 replacement = server.voice_client
+                assert task.done() and not original.is_listening()
+                assert len(worker.pipeline.segmenters) == 1
                 assert replacement is not original and worker.capture_ready("1")
                 assert requests == expected_requests
 
@@ -110,7 +170,6 @@ def test_expired_voice_retry_cannot_disconnect_replacement(tmp_path, monkeypatch
                 resume_old_work.set()
                 (result,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
                 assert server.voice_client is replacement and worker.capture_ready("1")
-                assert retired_before_join
                 assert result is None or isinstance(result, asyncio.CancelledError)
 
                 # Delayed gateway callbacks and cleanup must also stay local to the retired client.
