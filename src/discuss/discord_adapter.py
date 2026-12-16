@@ -9,13 +9,14 @@ import logging
 import socket
 import ssl
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
 from discord import app_commands
+from discord.voice_state import ConnectionFlowState
 from discord_voice_reception import AudioFrame, VoiceRecvClient
 
 from .calendar import window_at
@@ -92,6 +93,78 @@ class MemberSink:
         await self.sink.close(reason)
 
 
+class ManagedVoiceClient(VoiceRecvClient):
+    """Fence the previous session before Discord can register its successor."""
+
+    def __init__(self, client: discord.Client, channel: discord.abc.Connectable) -> None:
+        super().__init__(client, channel)
+        self._retiring = False
+        self._updates: set[asyncio.Task] = set()
+
+    @contextlib.contextmanager
+    def _track_update(self) -> Generator[None, None, None]:
+        # Gateway callbacks can start a fresh connector after awaiting socket
+        # closure, even when the previous poller is already gone.
+        task = asyncio.current_task()
+        assert task is not None
+        self._updates.add(task)
+        try:
+            yield
+        finally:
+            self._updates.discard(task)
+
+    def _retire(self) -> list[asyncio.Task]:
+        self._retiring = True
+        # discord.py 2.7.1's public disconnect leaves the poller alive during
+        # reconnect. Its timeout can send a leave for the *next* session.
+        tasks = [
+            task
+            for task in (self._connection._runner, self._connection._connector, *self._updates)
+            if task is not None and task is not asyncio.current_task() and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        return tasks
+
+    async def disconnect(self, *, force: bool = False) -> None:
+        tasks = self._retire()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.guild.voice_client is self:
+            await super().disconnect(force=force)
+        else:
+            # A fresh gateway READY forgets voice clients without closing
+            # them. Release local resources without issuing a server-wide leave.
+            await self.stop_listening("gateway reset")
+            self.stop()
+            await self._connection.soft_disconnect(with_state=ConnectionFlowState.disconnected)
+            self._connection._socket_reader.stop()
+
+    def cleanup(self) -> None:
+        # The SDK can also initiate cleanup from a gateway event. Its cache
+        # removal is keyed only by server, so a late cleanup must be harmless.
+        self._retire()
+        if self.guild.voice_client is self:
+            super().cleanup()
+        else:
+            self.stop()
+
+    async def on_voice_server_update(self, data: Mapping[str, object]) -> None:
+        if not self._retiring:
+            with self._track_update():
+                await super().on_voice_server_update(data)
+
+    async def on_voice_state_update(self, data: Mapping[str, object]) -> None:
+        # A forced disconnect still waits for the leave acknowledgement.
+        if not self._retiring or (
+            self.guild.voice_client is self
+            and self._connection._expecting_disconnect
+            and data.get("channel_id") is None
+        ):
+            with self._track_update():
+                await super().on_voice_state_update(data)
+
+
 class DiscordListener:
     def __init__(self, bot: Bot, config: Config, store: Store, pipeline: SpeechPipeline) -> None:
         self.name, self.bot, self.config, self.store, self.pipeline = bot.name, bot, config, store, pipeline
@@ -107,7 +180,7 @@ class DiscordListener:
         self._closing = False
         self.setup_failed = False
         self._startup_failures = 0
-        self._expected_channels: dict[str, str] = {}
+        self._assignments: dict[str, tuple[str, ManagedVoiceClient]] = {}
         self._name_cache: dict[str, tuple[float, str]] = {}
         self._name_slots = asyncio.Semaphore(4)
         self._add_commands()
@@ -279,6 +352,9 @@ class DiscordListener:
 
     def current_channel(self, server: str) -> str | None:
         voice = self._voice(server)
+        if voice is None and server in self._assignments:
+            # Keep an uncached session visible to reconciliation until release.
+            voice = self._assignments[server][1]
         return str(voice.channel.id) if voice else None
 
     def connected(self, server: str) -> bool:
@@ -287,7 +363,7 @@ class DiscordListener:
             voice is not None
             and voice.is_connected()
             and self.ready(server)
-            and str(voice.channel.id) == self._expected_channels.get(server)
+            and self._assignments.get(server) == (str(voice.channel.id), voice)
         )
 
     def capture_ready(self, server: str) -> bool:
@@ -324,13 +400,21 @@ class DiscordListener:
         target = instance.get_channel(int(channel)) if instance else None
         if instance is None or not isinstance(target, discord.VoiceChannel):
             raise ValueError("Configured voice channel is unavailable")
-        if self._voice(server) is not None:
+        if server in self._assignments or self._voice(server) is not None:
             await self.release(server)
         log.info("voice_join_requested", extra={"identity": self.name, "server": instance.name, "channel": target.name})
-        voice = await target.connect(cls=VoiceRecvClient, self_deaf=False, timeout=20)
-        self._expected_channels[server] = channel
+        try:
+            voice = await target.connect(cls=ManagedVoiceClient, self_deaf=False, timeout=20)
+        except asyncio.CancelledError as error:
+            # An external leave can cancel only the SDK connector. Report a
+            # failed assignment in that case, while propagating real shutdown.
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            raise ConnectionError("Voice connection interrupted during handshake") from error
         try:
             voice.listen(MemberSink(self.client, sink, server, channel), decode_pcm=True)
+            self._assignments[server] = (channel, voice)
             log.info(
                 "voice_capture_ready", extra={"identity": self.name, "server": instance.name, "channel": target.name}
             )
@@ -341,8 +425,8 @@ class DiscordListener:
 
     async def release(self, server: str) -> None:
         self.pipeline.playback.discard(server)
-        self._expected_channels.pop(server, None)
-        voice = self._voice(server)
+        assignment = self._assignments.pop(server, None)
+        voice = assignment[1] if assignment else self._voice(server)
         if voice is not None:
             log.info(
                 "voice_leave_requested", extra={"identity": self.name, "server": server, "channel": voice.channel.name}
@@ -700,6 +784,7 @@ class DiscordListener:
 
     async def close(self) -> None:
         self._closing = True
+        await asyncio.gather(*(self.release(server) for server in self._assignments), return_exceptions=True)
         await self.client.close()
         if self._task is not None:
             self._task.cancel()

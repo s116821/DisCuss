@@ -10,6 +10,10 @@ The application owns one Python process, a shared SQLite store, one local Whispe
 
 Development requires `uv sync --locked --all-groups --extra runtime`. Linux additionally needs the distribution's `libopus0` package. The runtime pins `discord-voice-reception==1.0.0` from PyPI with hashed locked distributions. Its receiver source is identical to the previously used immutable development commit. discord.py 2.7.1 handles gateway/DAVE sessions; the receiver handles attributed bounded audio delivery. See qualification-status.md for live MLS/DAVE acceptance evidence.
 
+## Voice connection recovery
+
+If the selected voice channel stays the same, the coordinator gives the current session five seconds to reconnect. It keeps checking capture readiness during that interval. After the deadline it retires outstanding connection attempts before replacing the client. A change in listening policy or loss of eligibility bypasses the wait. Voice recovery works independently of gateway startup retries.
+
 ## Protected setup
 
 Copy config.example.json outside the checkout, restrict it to the operator/service account, replace placeholder bot tokens, add decimal server/channel IDs and explicitly acknowledge the visible processing notice. On Linux use mode 0600. Windows requires private NTFS ACLs (no broad Users, Authenticated Users or Everyone read access). State paths are relative to the config's directory unless absolute. Keep state/model cache outside versioned code.

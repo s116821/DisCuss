@@ -18,6 +18,7 @@ from .speech import PipelineSink, SpeechPipeline
 from .storage import Store
 
 log = logging.getLogger(__name__)
+VOICE_RECOVERY_GRACE_SECONDS = 5
 
 
 class Listener(Protocol):
@@ -59,6 +60,7 @@ class Coordinator:
         self._selected: dict[str, str | None] = {}
         self._notices: set[tuple[str, str, str]] = set()
         self._retry: dict[tuple[str, str], float] = {}
+        self._recovery_deadlines: dict[tuple[str, str], float] = {}
         self._report_retry: dict[str, float] = {}
         self.errors: dict[str, str] = {}
         self._loop_errors: dict[str, type[BaseException]] = {}
@@ -117,6 +119,7 @@ class Coordinator:
             await asyncio.gather(*(worker.reconfigure(config) for worker in self.listeners.values()))
             self._hunt_due.clear()
             self._selected.clear()
+            self._recovery_deadlines.clear()
             self._notices.clear()
             log.info("configuration_reloaded")
 
@@ -240,6 +243,14 @@ class Coordinator:
         key = (worker.name, server.server_id)
         current = worker.current_channel(server.server_id)
         try:
+            interrupted = current is not None and current == target and not worker.connected(server.server_id)
+            if interrupted:
+                # Let the current voice session finish a transient reconnect. Keep
+                # checkpointing exposure below even while no new join is due.
+                deadline = self._recovery_deadlines.setdefault(key, monotonic + VOICE_RECOVERY_GRACE_SECONDS)
+            else:
+                self._recovery_deadlines.pop(key, None)
+                deadline = monotonic
             if current is not None and current != target:
                 log.info(
                     "assignment_released",
@@ -266,8 +277,9 @@ class Coordinator:
                 )
                 await worker.release(server.server_id)
                 current = None
-            if target is not None and (current != target or not worker.connected(server.server_id)):
-                if monotonic >= self._retry.get(key, 0):
+            if target is not None and (current != target or interrupted):
+                if monotonic >= max(deadline, self._retry.get(key, 0)):
+                    self._recovery_deadlines.pop(key, None)
                     log.info(
                         "assignment_requested",
                         extra={
@@ -286,7 +298,7 @@ class Coordinator:
                             "assignment_connected",
                             extra={"server": server.server_id, "identity": worker.name, "channel": target},
                         )
-                    except Exception:
+                    except (Exception, asyncio.CancelledError):
                         await sink.close("assignment failed")
                         raise
             channel = target or current

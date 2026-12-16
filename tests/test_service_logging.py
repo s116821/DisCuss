@@ -217,10 +217,12 @@ def test_assignment_events_distinguish_recovery_from_policy_move(tmp_path, caplo
         await coordinator.tick(moment(), 0)
         worker.connected_flag, worker.fail = False, True
         await coordinator.tick(moment() + timedelta(seconds=1), 1)
-        await coordinator.tick(moment() + timedelta(seconds=2), 2)
+        assert not any(r.msg == "assignment_retry_scheduled" for r in caplog.records)
+        await coordinator.tick(moment() + timedelta(seconds=6), 6)
+        await coordinator.tick(moment() + timedelta(seconds=7), 7)
         assert sum(r.msg == "assignment_retry_scheduled" for r in caplog.records) == 1
         assert any(r.msg == "assignment_requested" and r.reason == "connection_recovery" for r in caplog.records)
-        await coordinator.close(moment() + timedelta(seconds=3))
+        await coordinator.close(moment() + timedelta(seconds=8))
         store.close()
 
     caplog.set_level(logging.INFO)
