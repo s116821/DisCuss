@@ -5,7 +5,9 @@ DisCuss uses Python's standard logging API and the operating system's native log
 Set the top-level protected configuration field:
 
 ```json
-"logging": {"level": "INFO"}
+{
+  "logging": {"level": "INFO"}
+}
 ```
 
 The default is `INFO`. It includes INFO, WARNING and ERROR; `WARNING` includes WARNING and ERROR; `ERROR` includes only ERROR. Values must be uppercase. DEBUG is unavailable. Valid level changes apply during normal config reload; that existing reload also clears pending clips/excerpts and briefly reconciles voice assignments. Restart after a code upgrade.
@@ -54,16 +56,23 @@ Older releases could redirect stdout/stderr without configuring the logging API,
 
 For boot failures, correlate `service_starting`, `gateway_connecting` and `gateway_connection_failed` with `gateway_ready`. The failure `reason` distinguishes `connectivity` (retry until recovery/shutdown, maximum 30-second backoff) from `startup_failure` (five-failure budget, reset on gateway readiness). `gateway_retry_exhausted` reports that bounded runtime failure; certificate verification and HTTP/service/protocol errors do not retry forever. `gateway_authorization_failed` / `gateway_setup_failed` require correcting permanent setup. Existing Windows Task Scheduler retries remain a bounded fallback for process crashes, not the network recovery mechanism. A historical result `0x1` means that run exited with code 1; it does not identify the cause without the service events.
 
-Use an elevated PowerShell session for the existing Windows installation. Edit the protected JSON directly with your editor, preserving unrelated settings, then validate and restart using the installed interpreter:
+Changes to [speech workers](configuration.md#speech-workers), other transcription settings, enabled identities, credentials or the state directory require a restart. The running service exits if it detects one of these changes. For playback intervals, report channels or log levels, follow the [live policy edit instructions](configuration.md#editing-a-running-installation) instead.
+
+For a worker change on Windows, use elevated PowerShell. First create a private copy of `config.json` named `candidate.json` in the same protected directory, preserve its ACLs and edit only the worker count. Validate it before stopping the task. The commands below keep the original as a rollback copy.
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $root = 'C:\ProgramData\DisCuss'
 $current = Get-Content -LiteralPath "$root\current.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-& $current.python -m discuss.cli --config "$root\config.json" doctor
+$config = Join-Path $root 'config.json'
+$candidate = Join-Path $root 'candidate.json'
+$backup = Join-Path $root ("config-{0}.bak" -f [guid]::NewGuid())
+& $current.python -m discuss.cli --config $candidate doctor
 if ($LASTEXITCODE -ne 0) { throw 'Fix configuration before restarting' }
 Stop-ScheduledTask -TaskName DisCuss
 while ((Get-ScheduledTask -TaskName DisCuss).State -eq 'Running') { Start-Sleep -Milliseconds 250 }
+[System.IO.File]::Replace($candidate, $config, $backup)
 Start-ScheduledTask -TaskName DisCuss
 ```
 
-For atomic edits, prepare/validate a private candidate beside the config and replace the file as described in [configuration](configuration.md#editing-a-running-installation). Keep a protected rollback copy. Linux uses `sudo systemctl restart discuss.service` after validation. These are ordinary administrative commands; no generated one-off script is required. Native code upgrades still use the verified release installer, preserving state/models and boot settings.
+On Linux, validate the private candidate with `doctor`, stop `discuss.service`, replace the config atomically with ownership and mode preserved, then run `sudo systemctl start discuss.service`. Keep a protected rollback copy on either platform. After startup, check `speech_workers` in a fresh `state/health.json` and look for `gateway_ready` in the log. Check `voice_capture_ready` when an eligible channel is active.
