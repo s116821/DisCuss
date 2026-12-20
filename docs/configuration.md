@@ -10,17 +10,27 @@ Linux config requires 0600 permissions. Windows preflight rejects broad Everyone
 
 ## Speech workers
 
-Set `transcription.workers` to an integer from 1 through 8 and restart the service. An existing configuration that omits this field uses two workers. Set it to 1 to process one chunk at a time.
+DisCuss transcribes up to **two audio chunks at a time** by default. If you regularly game or do other work on the same PC, **use one worker** to leave more CPU time for those apps. Set `transcription.workers` to `1`, keeping any other transcription settings. If `transcription` is missing, merge this fragment into the top level of your config.
 
-The pool serves all speakers and servers. Each worker can use `transcription.cpu_threads` CPU threads (default 2). Extra workers can reduce queue delays if the host has spare capacity. They can also consume more CPU and memory. Compare dropped chunks, oldest capture age and process memory under similar loads before increasing concurrency.
+```json
+{
+  "transcription": {"workers": 1}
+}
+```
 
-`transcription.max_queue` limits **waiting** chunks independently. The defaults allow eight waiting chunks plus up to two in flight. A full queue rejects new chunks. The service records results in submission order, so a slower earlier chunk can delay a faster one.
+[Validate the change and restart DisCuss](logging.md#ordinary-configuration-edits-and-restarts). The setting accepts integers from 1 to 8. Omitting it restores the default of 2. The pool serves all speakers and servers. `transcription.cpu_threads` controls CPU threads **per worker** and defaults to 2. You can leave it alone.
+
+One worker handles one chunk at a time. When several people talk at once, the queue can fill and DisCuss drops new chunks. Skipped audio contributes no counts, quotes or replay clips. The bot keeps processing other chunks, so casual play can still feel normal even when the standings miss some words.
+
+By default, `transcription.max_queue` allows eight waiting chunks in addition to those being processed. Results are published in submission order. A slow earlier chunk can delay a later one.
+
+Check the speech queue’s **drops** in `/discuss status` or watch `dropped_chunks` in `state/health.json` during a busy session. If drops keep climbing and the PC has CPU and memory to spare, try two workers again. Compare similar sessions using the [runtime diagnostics](runtime.md#diagnosing-delayed-reports).
 
 ## Policy defaults
 
 Top-level `logging.level` defaults to `"INFO"`; choose `"WARNING"` or `"ERROR"` for quieter diagnostics. INFO includes all three supported levels. See [native service logs and queries](logging.md).
 
-Head Hunt uses one primary_bot and an explicit voice_channels list by default. To roam all accessible ordinary voice channels, set head_hunt.all_channels=true and voice_channels=[]; newly created/removed channels take effect at the next evaluation without editing IDs. Optional head_hunt.excluded_channel_ids subtracts channels from either scope. One bot listens in one selected channel at a time. Evaluation interval defaults to600seconds. Ordered priority_member_ids interpolate maximum_weight=10 to minimum_weight=1; unlisted humans use default_weight=1. One priority member gets maximum; zero total affinity idles. Bots, excluded/unavailable members and forbidden/full/empty channels contribute no score.
+Head Hunt uses one primary_bot and an explicit voice_channels list by default. To roam all accessible ordinary voice channels, set head_hunt.all_channels=true and voice_channels=[]; newly created/removed channels take effect at the next evaluation without editing IDs. Optional head_hunt.excluded_channel_ids subtracts channels from either scope. One bot listens in one selected channel at a time. The default evaluation interval is 600 seconds. Ordered priority_member_ids interpolate maximum_weight=10 to minimum_weight=1; unlisted humans use default_weight=1. One priority member gets maximum; zero total affinity idles. Bots, excluded/unavailable members and forbidden/full/empty channels contribute no score.
 
 Fixed Channels uses mode=fixed_channels and assignments with bot/channel_id. Each bot and channel appears once per server; the primary bot is assigned too. Separately create and authorize secondary applications and declare distinct enabled credentials before referencing them. The coordinator reconciles one or several listeners in the same process.
 
